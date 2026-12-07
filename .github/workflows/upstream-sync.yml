@@ -130,6 +130,40 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
     steps:
+      - name: Check Windows disk space
+        id: disk
+        shell: pwsh
+        run: |
+          function Format-Drive([string]$letter) {
+            $d = Get-PSDrive -Name $letter -ErrorAction SilentlyContinue
+            if ($null -eq $d) { return "${letter}: 不存在" }
+            $free = [math]::Round($d.Free / 1GB, 1)
+            $total = [math]::Round(($d.Used + $d.Free) / 1GB, 1)
+            return "${letter}: 可用 ${free} GB / 共 ${total} GB"
+          }
+          $cInfo = Format-Drive 'C'
+          $dInfo = Format-Drive 'D'
+          Write-Output $cInfo
+          Write-Output $dInfo
+          "c_info=$cInfo" >> $env:GITHUB_OUTPUT
+          "d_info=$dInfo" >> $env:GITHUB_OUTPUT
+
+      - name: Notify disk space
+        continue-on-error: true
+        uses: harryzcy/action-bark@v2.4.0
+        with:
+          status: custom
+          title: Codex Runner 磁盘空间
+          body: |
+            版本：${{ needs.patch.outputs.tag }}
+            ${{ steps.disk.outputs.c_info }}
+            ${{ steps.disk.outputs.d_info }}
+          device_key: ${{ secrets.BARK_DEVICE_KEY }}
+          bark_server_url: https://api.day.app
+          sound: calypso
+          level: active
+          group: codex-capacity-build
+
       - name: Notify test started
         continue-on-error: true
         uses: harryzcy/action-bark@v2.4.0
@@ -150,14 +184,14 @@ jobs:
       - name: Extract source to short path
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force C:\c | Out-Null
-          tar -xzf source.tgz -C C:\c --strip-components=1
+          New-Item -ItemType Directory -Force D:\c | Out-Null
+          tar -xzf source.tgz -C D:\c --strip-components=1
 
       - name: Resolve toolchain
         id: tc
         shell: pwsh
         run: |
-          $m = Select-String -Path C:/c/codex-rs/rust-toolchain.toml -Pattern 'channel = "(.+)"' | Select-Object -First 1
+          $m = Select-String -Path D:/c/codex-rs/rust-toolchain.toml -Pattern 'channel = "(.+)"' | Select-Object -First 1
           "toolchain=$($m.Matches[0].Groups[1].Value)" >> $env:GITHUB_OUTPUT
 
       - name: Install Rust ${{ steps.tc.outputs.toolchain }}
@@ -169,25 +203,25 @@ jobs:
       - name: Configure Cargo for Windows long paths
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force C:\c\cargo | Out-Null
-          "CARGO_HOME=C:\c\cargo" >> $env:GITHUB_ENV
+          New-Item -ItemType Directory -Force D:\c\cargo | Out-Null
+          "CARGO_HOME=D:\c\cargo" >> $env:GITHUB_ENV
           "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> $env:GITHUB_ENV
           git config --global core.longpaths true
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: C:/c/codex-rs -> target
-          shared-key: capacity-retry
+          workspaces: D:/c/codex-rs -> target
+          shared-key: capacity-retry-test
 
       - name: Check formatting
         shell: pwsh
-        run: cargo fmt --manifest-path C:/c/codex-rs/Cargo.toml --all -- --check
+        run: cargo fmt --manifest-path D:/c/codex-rs/Cargo.toml --all -- --check
 
       - name: Run focused tests
         shell: pwsh
         run: >
-          cargo test --manifest-path C:/c/codex-rs/Cargo.toml
+          cargo test --manifest-path D:/c/codex-rs/Cargo.toml
           -p codex-core --lib server_overloaded_fast_retry
           -- --nocapture
 
@@ -212,9 +246,23 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CACHE_ON_FAILURE: true
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
       # 与官方构建一致：把官方 tag 的提交号嵌入二进制，
       STABLE_GIT_COMMIT: ${{ needs.patch.outputs.commit }}
     steps:
+      - name: Check Windows disk space
+        shell: pwsh
+        run: |
+          foreach ($letter in @('C', 'D')) {
+            $d = Get-PSDrive -Name $letter -ErrorAction SilentlyContinue
+            if ($null -eq $d) { Write-Output "${letter}: 不存在" }
+            else {
+              $free = [math]::Round($d.Free / 1GB, 1)
+              $total = [math]::Round(($d.Used + $d.Free) / 1GB, 1)
+              Write-Output "${letter}: 可用 ${free} GB / 共 ${total} GB"
+            }
+          }
+
       - name: Notify build started
         continue-on-error: true
         uses: harryzcy/action-bark@v2.4.0
@@ -235,14 +283,14 @@ jobs:
       - name: Extract source to short path
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force C:\c | Out-Null
-          tar -xzf source.tgz -C C:\c --strip-components=1
+          New-Item -ItemType Directory -Force D:\c | Out-Null
+          tar -xzf source.tgz -C D:\c --strip-components=1
 
       - name: Resolve toolchain
         id: tc
         shell: pwsh
         run: |
-          $m = Select-String -Path C:/c/codex-rs/rust-toolchain.toml -Pattern 'channel = "(.+)"' | Select-Object -First 1
+          $m = Select-String -Path D:/c/codex-rs/rust-toolchain.toml -Pattern 'channel = "(.+)"' | Select-Object -First 1
           "toolchain=$($m.Matches[0].Groups[1].Value)" >> $env:GITHUB_OUTPUT
 
       - name: Install Rust ${{ steps.tc.outputs.toolchain }}
@@ -253,21 +301,21 @@ jobs:
       - name: Configure Cargo for Windows long paths
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force C:\c\cargo | Out-Null
-          "CARGO_HOME=C:\c\cargo" >> $env:GITHUB_ENV
+          New-Item -ItemType Directory -Force D:\c\cargo | Out-Null
+          "CARGO_HOME=D:\c\cargo" >> $env:GITHUB_ENV
           "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> $env:GITHUB_ENV
           git config --global core.longpaths true
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: C:/c/codex-rs -> target
-          shared-key: capacity-retry
+          workspaces: D:/c/codex-rs -> target
+          shared-key: capacity-retry-build
 
       - name: Build Windows Codex executable
         shell: pwsh
         run: >
-          cargo rustc --manifest-path C:/c/codex-rs/Cargo.toml
+          cargo rustc --manifest-path D:/c/codex-rs/Cargo.toml
           --release -p codex-cli --bin codex
           -- -C debuginfo=0 -C link-arg=/PDB:NONE
 
@@ -275,15 +323,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: codex-windows-x64
-          path: C:/c/codex-rs/target/release/codex.exe
+          path: D:/c/codex-rs/target/release/codex.exe
           if-no-files-found: error
           retention-days: 7
 
       - name: Verify executable
         shell: pwsh
         run: |
-          C:\c\codex-rs\target\release\codex.exe --version
-          C:\c\codex-rs\target\release\codex.exe --help | Select-Object -First 5
+          D:\c\codex-rs\target\release\codex.exe --version
+          D:\c\codex-rs\target\release\codex.exe --help | Select-Object -First 5
 
       - name: Notify build failure
         if: failure()
