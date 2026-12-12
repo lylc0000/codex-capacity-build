@@ -213,6 +213,7 @@ jobs:
         with:
           workspaces: D:/c/codex-rs -> target
           shared-key: capacity-retry-test
+          cache-targets: false
 
       - name: Check formatting
         shell: pwsh

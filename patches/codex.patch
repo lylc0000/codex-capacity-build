@@ -1,16 +1,17 @@
 diff --git a/codex-rs/core/src/responses_retry.rs b/codex-rs/core/src/responses_retry.rs
+index e52c7f3..8d6a97d 100644
 --- a/codex-rs/core/src/responses_retry.rs
 +++ b/codex-rs/core/src/responses_retry.rs
-@@ -22,6 +22,8 @@ use tracing::warn;
- 
+@@ -29,6 +29,8 @@ const LONG_RETRY_WAIT: Duration = Duration::from_secs(10);
  const INITIAL_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(5);
  const MAX_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(60);
+ const MAX_POST_TURN_REMOTE_COMPACTION_RETRIES: u64 = 2;
 +const SERVER_OVERLOADED_FAST_RETRY_MIN_DELAY_MS: u64 = 250;
 +const SERVER_OVERLOADED_FAST_RETRY_MAX_DELAY_MS: u64 = 2500;
  
  #[derive(Debug, Clone, Copy)]
  pub(crate) enum ResponsesStreamRequest {
-@@ -31,20 +33,43 @@ pub(crate) enum ResponsesStreamRequest {
+@@ -53,20 +55,43 @@ pub(crate) fn is_terminal_sampling_outcome(error: &CodexErr) -> bool {
  
  pub(crate) struct ResponsesStreamRetryState {
      retries: u64,
@@ -54,29 +55,26 @@ diff --git a/codex-rs/core/src/responses_retry.rs b/codex-rs/core/src/responses_
  /// Server retry advice retained after stream retries are exhausted. The turn ID
  /// prevents a reused Guardian session from applying advice from an earlier review.
  pub(crate) struct ExhaustedResponseRetry {
-@@ -64,6 +89,46 @@ pub(crate) async fn handle_response_stream_error(
+@@ -86,6 +111,43 @@ pub(crate) async fn handle_response_stream_error(
      request: ResponsesStreamRequest,
  ) -> Result<(), CodexErr> {
      let turn_context = &step_context.turn;
 +    if retry_state.fast_server_overloaded_retry
-+        && matches!(
-+            request,
-+            ResponsesStreamRequest::Sampling | ResponsesStreamRequest::RemoteCompactionV2
-+        )
 +        && matches!(err.details(), CodexErrorDetails::ServerOverloaded)
 +        && (!turn_context.session_source.is_internal()
-+            || matches!(request, ResponsesStreamRequest::RemoteCompactionV2))
++            || !matches!(request, ResponsesStreamRequest::Sampling))
 +    {
 +        retry_state.server_overloaded_retries =
 +            retry_state.server_overloaded_retries.saturating_add(1);
 +        let retry_count = retry_state.server_overloaded_retries;
-+        let operation = match request {
-+            ResponsesStreamRequest::Sampling => RetryOperation::Sampling,
-+            ResponsesStreamRequest::RemoteCompactionV2 => RetryOperation::RemoteCompactionV2,
-+        };
-+        let request_label = match request {
-+            ResponsesStreamRequest::Sampling => "sampling",
-+            ResponsesStreamRequest::RemoteCompactionV2 => "remote compaction",
++        let (operation, request_label) = match request {
++            ResponsesStreamRequest::Sampling => (RetryOperation::Sampling, "sampling"),
++            ResponsesStreamRequest::LocalCompaction(_) => {
++                (RetryOperation::LocalCompaction, "local compaction")
++            }
++            ResponsesStreamRequest::RemoteCompactionV2(_) => {
++                (RetryOperation::RemoteCompactionV2, "remote compaction")
++            }
 +        };
 +        let delay = server_overloaded_fast_retry_delay();
 +        warn!(
@@ -102,6 +100,7 @@ diff --git a/codex-rs/core/src/responses_retry.rs b/codex-rs/core/src/responses_
          && matches!(err.details(), CodexErrorDetails::ContentFilter)
      {
 diff --git a/codex-rs/core/src/responses_retry_tests.rs b/codex-rs/core/src/responses_retry_tests.rs
+index 41cfe5a..e28c384 100644
 --- a/codex-rs/core/src/responses_retry_tests.rs
 +++ b/codex-rs/core/src/responses_retry_tests.rs
 @@ -1,5 +1,6 @@
@@ -110,8 +109,8 @@ diff --git a/codex-rs/core/src/responses_retry_tests.rs b/codex-rs/core/src/resp
 +use super::fast_server_overloaded_retry_enabled;
  use super::handle_response_stream_error;
  use super::log_retry;
- use crate::realtime_history::RealtimeHistoryState;
-@@ -13,6 +14,101 @@ use tokio::sync::Mutex;
+ use super::should_report_first_websocket_retry;
+@@ -18,6 +19,127 @@ use tokio::sync::Mutex;
  use tokio::time::Instant;
  use tracing_test::internal::MockWriter;
  
@@ -130,7 +129,6 @@ diff --git a/codex-rs/core/src/responses_retry_tests.rs b/codex-rs/core/src/resp
 +        Duration::from_secs(5),
 +        handle_response_stream_error(
 +            &mut retry_state,
-+            /*max_retries*/ 0,
 +            CodexErr::ServerOverloaded,
 +            &mut client_session,
 +            &session,
@@ -142,6 +140,35 @@ diff --git a/codex-rs/core/src/responses_retry_tests.rs b/codex-rs/core/src/resp
 +    .expect("fast capacity retry should not wait for the normal retry budget");
 +
 +    result.expect("capacity error should be retried instead of ending the turn");
++    assert_eq!(retry_state.server_overloaded_retries, 1);
++}
++
++#[tokio::test]
++async fn server_overloaded_fast_retry_covers_local_compaction() {
++    let (mut session, turn_context) = make_session_and_context().await;
++    let step_context = StepContext::for_test(Arc::new(turn_context));
++    session.realtime_history = Some(Mutex::new(RealtimeHistoryState::default()));
++    let mut client_session = session.services.model_client.new_session();
++    let mut retry_state = ResponsesStreamRetryState {
++        fast_server_overloaded_retry: true,
++        ..Default::default()
++    };
++
++    let result = tokio::time::timeout(
++        Duration::from_secs(5),
++        handle_response_stream_error(
++            &mut retry_state,
++            CodexErr::ServerOverloaded,
++            &mut client_session,
++            &session,
++            &step_context,
++            ResponsesStreamRequest::LocalCompaction(CompactionPhase::PreTurn),
++        ),
++    )
++    .await
++    .expect("fast capacity retry should apply to local compaction too");
++
++    result.expect("local compaction capacity error should be retried instead of failing");
 +    assert_eq!(retry_state.server_overloaded_retries, 1);
 +}
 +
@@ -160,12 +187,11 @@ diff --git a/codex-rs/core/src/responses_retry_tests.rs b/codex-rs/core/src/resp
 +        Duration::from_secs(5),
 +        handle_response_stream_error(
 +            &mut retry_state,
-+            /*max_retries*/ 0,
 +            CodexErr::ServerOverloaded,
 +            &mut client_session,
 +            &session,
 +            &step_context,
-+            ResponsesStreamRequest::RemoteCompactionV2,
++            ResponsesStreamRequest::RemoteCompactionV2(CompactionPhase::PreTurn),
 +        ),
 +    )
 +    .await
@@ -188,7 +214,6 @@ diff --git a/codex-rs/core/src/responses_retry_tests.rs b/codex-rs/core/src/resp
 +
 +    let result = handle_response_stream_error(
 +        &mut retry_state,
-+        /*max_retries*/ 0,
 +        CodexErr::ServerOverloaded,
 +        &mut client_session,
 +        &session,
@@ -210,6 +235,6 @@ diff --git a/codex-rs/core/src/responses_retry_tests.rs b/codex-rs/core/src/resp
 +    )));
 +}
 +
- #[tokio::test]
- async fn sampling_retry_logs_stream_error_context() {
-     let (_session, turn_context) = make_session_and_context().await;
+ // Debug builds also notify on short reconnects. Exercise the release decision directly.
+ #[tokio::test(start_paused = true)]
+ async fn first_websocket_retry_notice_requires_a_long_server_delay() {
