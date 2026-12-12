@@ -208,13 +208,6 @@ jobs:
           "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> $env:GITHUB_ENV
           git config --global core.longpaths true
 
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: D:/c/codex-rs -> target
-          shared-key: capacity-retry-test
-          cache-targets: false
-
       - name: Check formatting
         shell: pwsh
         run: cargo fmt --manifest-path D:/c/codex-rs/Cargo.toml --all -- --check
